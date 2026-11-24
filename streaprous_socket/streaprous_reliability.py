@@ -1,4 +1,3 @@
-from turtle import done
 
 from streaprous_socket.streaprous_raw_connection import (
     connections, connections_lock, build_tcp_packet, build_ip_header, conn_struct
@@ -47,22 +46,22 @@ def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
     total_sent = 0
     current_seq = seq
     pkt_queue= get_packet_queue((dest_ip, dst_port))  # Retrieve the global packet queue
-    send_queue = deque() 
+    sliding_window = deque() 
     oldest_unacked= seq
     key = (dest_ip, dst_port)
-    cc = congestion.setdefault(key, CubicController(mss=mss))
-    offset = 0
+    congestion_control = congestion.setdefault(key, CubicController(mss=mss))
     offset_res = (5 << 4) + 0
     urg_ptr = 0
     
-                
-    def make_segment(seq_no, data):
+    
+    # Helper to make a packet to send over raw socket            
+    def make_packet(seq_no, data):
         draft = pack_tcp_header(src_port, dst_port, seq_no, ack_seq, offset_res, flags, rcv_wnd, 0, urg_ptr)
         csum = compute_tcp_checksum(src_ip, dest_ip, draft, data)
         hdr = pack_tcp_header(src_port, dst_port, seq_no, ack_seq, offset_res, flags, rcv_wnd, csum, urg_ptr)
         return build_ip_header(src_ip, dest_ip, socket.IPPROTO_TCP, len(hdr) + len(data)) + hdr + data
 
-    timeout = 1.0  # Timeout in second
+    timeout = 1.0 #timeout init
     estimated_rtt = None
     dev_rtt = None
 
@@ -71,10 +70,68 @@ def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
     retries = 0
     dup_acks = 0
     deadline = time.time() + timeout
-    while offset < len(data_mv) or send_queue:                             
-        cwnd = int(cc.cwnd) // mss * mss       # whole packets only, avoids tiny segments
-        can = usable(flow[key]["peer_rwnd"], cwnd, current_seq, oldest_unacked)
-        if can == 0 and not send_queue: 
+    # While the current sequence number is less than the end of the data payload or the sliding window still have stuff in it we continue to send.
+    while current_seq - seq < len(data_mv) or len(sliding_window) > 0:
+        didsth= False
+
+        while not pkt_queue.empty():
+            packet, _ = pkt_queue.get_nowait()
+            deadline = time.time() + timeout
+            ipheader_L = (packet[0] & 0x0F) * 4
+            tcp = unpack_tcp_header(packet[ipheader_L:])
+            
+            st = flow[key]
+            st["peer_rwnd"] = tcp['window']
+            st["unanswered_probes"] = 0
+            
+            if tcp['ack_seq'] > oldest_unacked:# client acked some data
+                    popped = None
+                    while sliding_window and sliding_window[0][0]+sliding_window[0][2] <= tcp['ack_seq']: 
+                        popped=sliding_window.popleft()
+                    if  popped is not None and popped[3] is not None:  
+                        sample_rtt = time.time() - popped[3]
+                    else:
+                        sample_rtt = None 
+                    if sample_rtt is not None:
+                        if estimated_rtt is None:
+                            estimated_rtt = sample_rtt
+                            dev_rtt = sample_rtt / 2
+                        else:
+                            dev_rtt = (1 - beta) * dev_rtt + beta * abs(sample_rtt - estimated_rtt)
+                            estimated_rtt = (1 - alpha) * estimated_rtt + alpha * sample_rtt
+                        timeout = max(0.2, estimated_rtt + 4 * dev_rtt)
+                    retries = 0
+                    congestion_control.on_ack(acked_bytes=tcp['ack_seq'] - oldest_unacked)
+                    oldest_unacked = tcp['ack_seq']
+                    dup_acks = 0
+                    deadline = time.time() + timeout
+
+            elif tcp['ack_seq'] == oldest_unacked and len(sliding_window) > 0:      # client still asking for this chunk
+                dup_acks += 1 #dup_acks count for the oldest unacked packet
+                if dup_acks == 3:
+                    print(f"[Streap_RDT] 3 dup ACKs for seq={sliding_window[0][0]}, fast retransmit")
+                    sock.sendto(sliding_window[0][1], (dest_ip, 0))
+                    sliding_window[0] = (sliding_window[0][0], sliding_window[0][1], sliding_window[0][2], None)
+                    congestion_control.on_loss()
+                    deadline = time.time() + timeout
+            didsth= True
+    
+        if len(sliding_window) > 0 and time.time() > deadline: 
+            if retries > 10:
+                raise ConnectionError(f"no ACK for seq={sliding_window[0][0]} after 10 retries")        
+            dup_acks = 0
+            sock.sendto(sliding_window[0][1], (dest_ip, 0))
+            sliding_window[0] = (sliding_window[0][0], sliding_window[0][1], sliding_window[0][2], None)
+            congestion_control.on_loss()
+            retries += 1
+            deadline = time.time() + timeout                  
+            didsth= True           
+
+        offset = current_seq - seq      # position inside the payload, derived from current_seq
+        cwnd = int(congestion_control.cwnd) // mss * mss       # whole packets only, avoids tiny segments
+        usable_bytes = usable(flow[key]["peer_rwnd"], cwnd, current_seq, oldest_unacked)
+        if usable_bytes == 0 and len(sliding_window) == 0:
+            #probing to check if the rcv window has opened up. 
             st = flow[key]
             while st["peer_rwnd"] == 0:
                 if probe_gave_up(st["unanswered_probes"]):
@@ -83,7 +140,8 @@ def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
                 if not should_probe(st["peer_rwnd"], 0, st["last_probe"], now):
                     time.sleep(st["last_probe"] + PROBE_INTERVAL - now)
                     continue
-                sock.sendto(make_segment(current_seq, data_mv[offset:offset + 1].tobytes()), (dest_ip, 0))
+                offset = current_seq - seq
+                sock.sendto(make_packet(current_seq, data_mv[offset:offset + 1].tobytes()), (dest_ip, 0))
                 st["last_probe"] = now
                 st["unanswered_probes"]+=1
                 print(f"[Streap_flctrl] zero window, probe {st['unanswered_probes']} at seq={current_seq}")       
@@ -96,83 +154,31 @@ def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
                 st["peer_rwnd"] = tcp['window']
                 st["unanswered_probes"] = 0
                 if tcp['ack_seq'] > current_seq:
-                    offset += 1
                     total_sent += 1
                     current_seq += 1
                     oldest_unacked = current_seq
-                continue  
-            continue
-        if offset < len(data_mv) and can > 0:        
-            size = min(mss, can, len(data_mv) - offset)
-            chunk_bytes = data_mv[offset:offset + size].tobytes()
 
-            offset += size
-            
-            full_packet = make_segment(current_seq, chunk_bytes)
+        while usable_bytes > 0 and offset < len(data_mv):
+            size = min(mss, usable_bytes, len(data_mv) - offset)
+            packet_data = data_mv[offset:offset + size].tobytes()
+            full_packet = make_packet(current_seq, packet_data)
             sock.sendto(full_packet, (dest_ip, 0))
             send_time = time.time()
-            send_queue.append((current_seq, full_packet, len(chunk_bytes), send_time))
-            total_sent += len(chunk_bytes)
-            current_seq += len(chunk_bytes)
-
-            if len(send_queue) == 1:
-                    deadline = time.time() + timeout
-            continue
-        if send_queue:
-            try:
-                packet, _ = pkt_queue.get(timeout=max(0, deadline - time.time()))
-            except queue.Empty:
-                if retries > 10:
-                    raise ConnectionError(f"no ACK for seq={send_queue[0][0]} after 10 retries")
-                print(f"[Streap_RDT] Timeout for seq={send_queue[0][0]}, resending...")
-                dup_acks = 0
-                sock.sendto(send_queue[0][1], (dest_ip, 0))
-                send_queue[0] = (send_queue[0][0], send_queue[0][1], send_queue[0][2], None)
-                cc.on_loss()
-                retries += 1
+            was_empty = len(sliding_window) == 0
+            sliding_window.append((current_seq, full_packet, len(packet_data), send_time))
+            total_sent += len(packet_data)
+            current_seq += len(packet_data)
+            offset += size
+            usable_bytes -= size
+            if was_empty:
                 deadline = time.time() + timeout
-                continue                                   # timer ran out
-            ihl = (packet[0] & 0x0F) * 4
-            tcp = unpack_tcp_header(packet[ihl:])
-            
-            st = flow[key]
-            st["peer_rwnd"] = tcp['window']
-            st["unanswered_probes"] = 0
-                        
-            if tcp['ack_seq'] > oldest_unacked:      # client acked some data
-                popped = None
-                while send_queue and send_queue[0][0]+send_queue[0][2] <= tcp['ack_seq']: 
-                    popped=send_queue.popleft()
-                if  popped is not None and popped[3] is not None:  
-                    sample_rtt = time.time() - popped[3]
-                else:
-                    sample_rtt = None 
-                if sample_rtt is not None:
-                    if estimated_rtt is None:
-                        estimated_rtt = sample_rtt
-                        dev_rtt = sample_rtt / 2
-                    else:
-                        dev_rtt = (1 - beta) * dev_rtt + beta * abs(sample_rtt - estimated_rtt)
-                        estimated_rtt = (1 - alpha) * estimated_rtt + alpha * sample_rtt
-                    timeout = max(0.2, estimated_rtt + 4 * dev_rtt)
-                retries = 0
-                cc.on_ack(acked_bytes=tcp['ack_seq'] - oldest_unacked)
-                oldest_unacked = tcp['ack_seq']
-                dup_acks = 0
-                deadline = time.time() + timeout
-                continue                                
+            didsth= True
 
-            if tcp['ack_seq'] == oldest_unacked:      # client still asking for this chunk
-                dup_acks += 1
-                if dup_acks == 3:
-                    print(f"[Streap_RDT] 3 dup ACKs for seq={send_queue[0][0]}, fast retransmit")
-                    sock.sendto(send_queue[0][1], (dest_ip, 0))
-                    send_queue[0] = (send_queue[0][0], send_queue[0][1], send_queue[0][2], None)
-                    cc.on_loss()
-                    deadline = time.time() + timeout
-                    continue
+        if not didsth:
+            time.sleep(0.01)  
+    
 
-            # any other packet (old ACK, etc.): ignore and keep waiting
+
 
     print(f"[Streap_RDT] Sent {total_sent} bytes, next_seq={current_seq}")
     return total_sent, current_seq
@@ -227,8 +233,8 @@ def reliable_receive(s: socket.socket, conn_info: conn_struct) -> bytes:
                 continue
             
             
-            ihl = (packet[0] & 0x0F) * 4
-            tcp_packet = packet[ihl:]  
+            ipheader_L = (packet[0] & 0x0F) * 4
+            tcp_packet = packet[ipheader_L:]  
             
             if len(tcp_packet) < 20:
                 continue
