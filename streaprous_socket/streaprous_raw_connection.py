@@ -779,10 +779,10 @@ def close_all_connections():
 
 def forget_connection(client_key):
     """Clean up utils"""
-    from .streaprous_reliability import reorder_buffers  
+    from .streaprous_reliability import held_packets_by_client
     from .streaprous_flow_control import flow
     with connections_lock:
         connections.pop(client_key, None)
     remove_packet_queue(client_key)
-    reorder_buffers.pop(client_key, None)
+    held_packets_by_client.pop(client_key, None)
     flow.pop(client_key, None)

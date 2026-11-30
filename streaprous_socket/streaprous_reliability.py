@@ -18,7 +18,7 @@ import struct
 import time
 import queue
 from collections import namedtuple
-reorder_buffers = {}
+held_packets_by_client = {}
 congestion = {}         # one CUBIC controller per connection, kept between sends
 def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
         payload, auto_chunk=True, mss=1460, flags=0x18, rcv_wnd=RCV_BUF):
@@ -76,7 +76,6 @@ def reliable_send( sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
 
         while not pkt_queue.empty():
             packet, _ = pkt_queue.get_nowait()
-            deadline = time.time() + timeout
             ipheader_L = (packet[0] & 0x0F) * 4
             tcp = unpack_tcp_header(packet[ipheader_L:])
             
@@ -299,7 +298,10 @@ def reliable_receive(s: socket.socket, conn_info: conn_struct) -> bytes:
                 
                 if len(app_payload) > 0:
                     expected = session.client_seq
-                    buf = reorder_buffers.setdefault(client_key, {})
+                    if client_key not in held_packets_by_client:
+                        held_packets_by_client[client_key] = {}
+
+                    held_packets = held_packets_by_client[client_key]
                     data = b""
                     #Pure function used to delegate responsibility for Flow Control
                     # Drop duplicates and segments beyond the receive window.
@@ -308,13 +310,13 @@ def reliable_receive(s: socket.socket, conn_info: conn_struct) -> bytes:
                     if type == "in_order":                 # in order -> deliver + pull from buffer
                         data = app_payload
                         expected += len(app_payload)
-                        while expected in buf:
-                            nxt = buf.pop(expected)
+                        while expected in held_packets:
+                            nxt = held_packets.pop(expected)
                             data += nxt
                             expected += len(nxt)
                         st["rcv_buffer"] += data
                     elif type == "hold":                # gap -> hold it
-                        buf[pkt_seq] = app_payload
+                        held_packets[pkt_seq] = app_payload
                         print(f"[Streap_RDT] Out of order seq={pkt_seq}, want {expected}, buffered")
                     else:                                   # old duplicate -> drop
                         print(f"[Streap_RDT] Duplicate seq={pkt_seq}, ignored")
