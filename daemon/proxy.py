@@ -1,214 +1,197 @@
-#
-# Copyright (C) 2026 pdnguyen of HCMC University of Technology VNU-HCM.
-# All rights reserved.
-# This file is part of the CO3093/CO3094 course.
-#
-# StreapRous release
-#
-# The authors hereby grant to Licensee personal permission to use
-# and modify the Licensed Source Code for the sole purpose of studying
-# while attending the course
-#
-
 """
 daemon.proxy
 ~~~~~~~~~~~~~~~~~
 
-This module implements a simple proxy server using Python's socket and threading libraries.
-It routes incoming HTTP requests to backend services based on hostname mappings and returns
-the corresponding responses to clients.
-
-Requirement:
------------------
-- socket: provides socket networking interface.
-- threading: enables concurrent client handling via threads.
-- response: customized :class: `Response <Response>` utilities.
-- httpadapter: :class: `HttpAdapter <HttpAdapter >` adapter for HTTP request processing.
-- dictionary: :class: `CaseInsensitiveDict <CaseInsensitiveDict>` for managing headers and cookies.
-
+HTTP reverse proxy with Host-based virtual host routing and round-robin load balancing.
 """
+
 import socket
 import threading
-from .response import *
-from .httpadapter import HttpAdapter
-from .dictionary import CaseInsensitiveDict
+from .response import Response
 
-#: A dictionary mapping hostnames to backend IP and port tuples.
-#: Used to determine routing targets for incoming requests.
 PROXY_PASS = {
-    "192.168.56.103:8080": ('192.168.56.103', 9000),
-    "app1.local": ('192.168.56.103', 9001),
-    "app2.local": ('192.168.56.103', 9002),
+    "192.168.56.114:8080": ("192.168.56.114", 9000),
+    "app1.local": ("192.168.56.114", 9001),
+    "app2.local": ("192.168.56.114", 9002),
 }
+
+_rr_counters = {}
+_rr_lock = threading.Lock()
+
+
+def _parse_target(target):
+    """Normalize a backend target string or tuple into (host, port)."""
+    if isinstance(target, (tuple, list)) and len(target) == 2:
+        return str(target[0]), int(target[1])
+
+    if isinstance(target, str):
+        cleaned = target.strip()
+        if cleaned.startswith("http://"):
+            cleaned = cleaned[len("http://"):]
+        cleaned = cleaned.rstrip("/")
+        if ":" in cleaned:
+            host, port = cleaned.rsplit(":", 1)
+            return host.strip(), int(port.strip())
+        return cleaned, 80
+
+    return None, None
+
+
+def _response_complete(buf):
+    """Return True once full HTTP headers and Content-Length body have arrived."""
+    sep_idx = buf.find(b"\r\n\r\n")
+    if sep_idx == -1:
+        return False
+
+    header_block = buf[:sep_idx].decode("utf-8", errors="replace")
+    content_length = None
+    for line in header_block.splitlines()[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            if k.strip().lower() == "content-length":
+                try:
+                    content_length = int(v.strip())
+                except ValueError:
+                    content_length = None
+                break
+
+    if content_length is None:
+        return False
+
+    body_len = len(buf) - (sep_idx + 4)
+    return body_len >= content_length
 
 
 def forward_request(host, port, request):
-    """
-    Forwards an HTTP request to a backend server and retrieves the response.
-
-    :params host (str): IP address of the backend server.
-    :params port (int): port number of the backend server.
-    :params request (str): incoming HTTP request.
-
-    :rtype bytes: Raw HTTP response from the backend server. If the connection
-                  fails, returns a 404 Not Found response.
-    """
-
+    """Forward an HTTP request to a backend server and return its response."""
     backend = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    backend.settimeout(5.0)
 
     try:
-        backend.connect((host, port))
-        backend.sendall(request.encode())
-        response = b""
+        backend.connect((host, int(port)))
+        payload = request.encode("utf-8") if isinstance(request, str) else request
+        backend.sendall(payload)
+
+        response = bytearray()
         while True:
-            chunk = backend.recv(4096)
+            try:
+                chunk = backend.recv(4096)
+            except socket.timeout:
+                break
             if not chunk:
                 break
-            response += chunk
-        return response
+            response.extend(chunk)
+            if _response_complete(response):
+                break
+
+        return bytes(response) if response else Response().build_notfound()
     except socket.error as e:
-      print("Socket error: {}".format(e))
-      return (
-            "HTTP/1.1 404 Not Found\r\n"
-            "Content-Type: text/plain\r\n"
-            "Content-Length: 13\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "404 Not Found"
-        ).encode('utf-8')
+        print("[Proxy] Socket error forwarding to {}:{}: {}".format(host, port, e))
+        return Response().build_notfound()
+    finally:
+        backend.close()
 
 
 def resolve_routing_policy(hostname, routes):
-    """
-    Handles an routing policy to return the matching proxy_pass.
-    It determines the target backend to forward the request to.
+    """Select target (host, port) for the incoming Host header and routing table."""
+    active_routes = routes if routes else PROXY_PASS
+    if not hostname or hostname not in active_routes:
+        return None, None
 
-    :params host (str): IP address of the request target server.
-    :params port (int): port number of the request target server.
-    :params routes (dict): dictionary mapping hostnames and location.
-    """
+    entry = active_routes[hostname]
 
-    print(hostname)
-    proxy_map, policy = routes.get(hostname,('127.0.0.1:9000','round-robin'))
-    print(proxy_map)
-    print(policy)
+    # Entry produced by start_proxy.parse_virtual_hosts -> (proxy_map, policy)
+    if (
+        isinstance(entry, tuple)
+        and len(entry) == 2
+        and isinstance(entry[1], str)
+        and not entry[1].isdigit()
+    ):
+        proxy_map, policy = entry
+        if isinstance(proxy_map, list):
+            if not proxy_map:
+                return None, None
+            if policy == "round-robin":
+                with _rr_lock:
+                    idx = _rr_counters.get(hostname, 0) % len(proxy_map)
+                    _rr_counters[hostname] = idx + 1
+                target = proxy_map[idx]
+            else:
+                target = proxy_map[0]
+            return _parse_target(target)
+        return _parse_target(proxy_map)
 
-    proxy_host = ''
-    proxy_port = '9000'
-    if isinstance(proxy_map, list):
-        if len(proxy_map) == 0:
-            print("[Proxy] Emtpy resolved routing of hostname {}".format(hostname))
-            print("Empty proxy_map result")
-            # TODO: implement the error handling for non mapped host
-            #       the policy is design by team, but it can be 
-            #       basic default host in your self-defined system
-            # Use a dummy host to raise an invalid connection
-            proxy_host = '127.0.0.1'
-            proxy_port = '9000'
-        elif len(value) == 1:
-            proxy_host, proxy_port = proxy_map[0].split(":", 2)
-        #elif: # apply the policy handling 
-        #   proxy_map
-        #   policy
-        else:
-            # Out-of-handle mapped host
-            proxy_host = '127.0.0.1'
-            proxy_port = '9000'
-    else:
-        print("[Proxy] resolve route of hostname {} is a singulair to".format(hostname))
-        proxy_host, proxy_port = proxy_map.split(":", 2)
+    return _parse_target(entry)
 
-    return proxy_host, proxy_port
+
+def _extract_host(raw_request):
+    """Extract Host header value from a raw HTTP request string."""
+    header_part = raw_request.split("\r\n\r\n", 1)[0]
+    for line in header_part.splitlines()[1:]:
+        if ":" in line:
+            key, val = line.split(":", 1)
+            if key.strip().lower() == "host":
+                return val.strip()
+    return None
+
 
 def handle_client(ip, port, conn, addr, routes):
-    """
-    Handles an individual client connection by parsing the request,
-    determining the target backend, and forwarding the request.
-
-    The handler extracts the Host header from the request to
-    matches the hostname against known routes. In the matching
-    condition,it forwards the request to the appropriate backend.
-
-    The handler sends the backend response back to the client or
-    returns 404 if the hostname is unreachable or is not recognized.
-
-    :params ip (str): IP address of the proxy server.
-    :params port (int): port number of the proxy server.
-    :params conn (socket.socket): client connection socket.
-    :params addr (tuple): client address (IP, port).
-    :params routes (dict): dictionary mapping hostnames and location.
-    """
-
-    request = conn.recv(1024).decode()
-
-    # Extract hostname
-    for line in request.splitlines():
-        if line.lower().startswith('host:'):
-            hostname = line.split(':', 1)[1].strip()
-
-    print("[Proxy] {} at Host: {}".format(addr, hostname))
-
-    # Resolve the matching destination in routes and need conver port
-    # to integer value
-    resolved_host, resolved_port = resolve_routing_policy(hostname, routes)
+    """Route an individual client HTTP request to its matched backend."""
     try:
-        resolved_port = int(resolved_port)
-    except ValueError:
-        print("Not a valid integer")
+        raw_bytes = conn.recv(4096)
+        if not raw_bytes:
+            return
 
-    if resolved_host:
-        print("[Proxy] Host name {} is forwarded to {}:{}".format(hostname,resolved_host, resolved_port))
-        response = forward_request(resolved_host, resolved_port, request)        
-    else:
-        response = (
-            "HTTP/1.1 404 Not Found\r\n"
-            "Content-Type: text/plain\r\n"
-            "Content-Length: 13\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "404 Not Found"
-        ).encode('utf-8')
-    conn.sendall(response)
-    conn.close()
+        request_str = raw_bytes.decode("utf-8", errors="replace")
+        hostname = _extract_host(request_str)
+        print("[Proxy] {} at Host: {}".format(addr, hostname))
+
+        resolved_host, resolved_port = resolve_routing_policy(hostname, routes)
+        if resolved_host and resolved_port:
+            print(
+                "[Proxy] Host name {} is forwarded to {}:{}".format(
+                    hostname, resolved_host, resolved_port
+                )
+            )
+            response = forward_request(resolved_host, resolved_port, raw_bytes)
+        else:
+            response = Response().build_notfound()
+
+        conn.sendall(response)
+    except Exception as e:
+        print("[Proxy] Error handling client {}: {}".format(addr, e))
+        try:
+            conn.sendall(Response().build_notfound())
+        except Exception:
+            pass
+    finally:
+        conn.close()
+
 
 def run_proxy(ip, port, routes):
-    """
-    Starts the proxy server and listens for incoming connections. 
-
-    The process dinds the proxy server to the specified IP and port.
-    In each incomping connection, it accepts the connections and
-    spawns a new thread for each client using `handle_client`.
- 
-
-    :params ip (str): IP address to bind the proxy server.
-    :params port (int): port number to listen on.
-    :params routes (dict): dictionary mapping hostnames and location.
-
-    """
-
+    """Start the proxy server and spawn a thread for each incoming connection."""
     proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    proxy.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
     try:
         proxy.bind((ip, port))
         proxy.listen(50)
-        print("[Proxy] Listening on IP {} port {}".format(ip,port))
+        print("[Proxy] Listening on IP {} port {}".format(ip, port))
+
         while True:
             conn, addr = proxy.accept()
-            #
-            #  TODO: implement the step of the client incomping connection
-            #        using multi-thread programming with the
-            #        provided handle_client routine
-            #
+            client_thread = threading.Thread(
+                target=handle_client,
+                args=(ip, port, conn, addr, routes),
+                daemon=True,
+            )
+            client_thread.start()
     except socket.error as e:
-      print("Socket error: {}".format(e))
+        print("[Proxy] Socket error: {}".format(e))
+    finally:
+        proxy.close()
+
 
 def create_proxy(ip, port, routes):
-    """
-    Entry point for launching the proxy server.
-
-    :params ip (str): IP address to bind the proxy server.
-    :params port (int): port number to listen on.
-    :params routes (dict): dictionary mapping hostnames and location.
-    """
-
+    """Entry point for launching the proxy server."""
     run_proxy(ip, port, routes)

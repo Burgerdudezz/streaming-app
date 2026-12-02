@@ -183,7 +183,7 @@ def reliable_send(sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
             if was_empty:
                 deadline = time.time() + timeout
             didsth = True
-
+        # Wait because loop might just run again and again doing nothing if the sistem is full and eat up cpu resource lol
         if not didsth:
             time.sleep(0.01)
 
