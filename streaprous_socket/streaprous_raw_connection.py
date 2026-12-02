@@ -27,7 +27,9 @@ import time
 import queue
 from collections import namedtuple
 import netifaces
+from .streaprous_congestion_control import CubicController
 
+TCP_MSS = 1400
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
     start_packet_dispatcher,
@@ -563,7 +565,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 "unanswered_probes": 0,
                                 "last_probe": 0.0,
                             }
-                                                        
+                            from .streaprous_reliability import congestion
+                            congestion[client_key] = CubicController(mss=TCP_MSS)                            
                             session = connections[client_key]
 
 
@@ -689,14 +692,14 @@ def run_conn_send(sock: socket.socket, conn_info: conn_struct, payload: bytes) -
         conn_info.server_port, conn_info.client_port,
         seq=session.server_seq, ack_seq=session.client_seq,
         payload=payload,
-        rcv_wnd = current_rwnd(key, session.client_seq)
+        mss=TCP_MSS,
+        rcv_wnd=current_rwnd(key, session.client_seq)
     )
-    
+
     with connections_lock:
         if key in connections:
             connections[key] = connections[key]._replace(server_seq=next_seq)
     return sent, next_seq
-
 
 
 def close_connection(s: socket.socket, conn_info: conn_struct):
@@ -779,10 +782,11 @@ def close_all_connections():
 
 def forget_connection(client_key):
     """Clean up utils"""
-    from .streaprous_reliability import held_packets_by_client
+    from .streaprous_reliability import held_packets_by_client, congestion
     from .streaprous_flow_control import flow
     with connections_lock:
         connections.pop(client_key, None)
     remove_packet_queue(client_key)
     held_packets_by_client.pop(client_key, None)
     flow.pop(client_key, None)
+    congestion.pop(client_key, None)

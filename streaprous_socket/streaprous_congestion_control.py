@@ -1,10 +1,8 @@
 """
 StreapRous Congestion Control (CUBIC).
 
-Moved unchanged from nalux's commit 9e7934b (streaprous_socket/transport_control.py,
-branch feat/raw-socket-tcp) after PR #12 was reverted. Not wired into reliable_send yet:
-the hook is the `cwnd` argument of usable(peer_rwnd, cwnd, snd_nxt, snd_una), which
-reliable_send currently passes as float("inf").
+Byte-denominated CUBIC congestion controller wired into
+streaprous_reliability.reliable_send() via usable(peer_rwnd, cwnd, snd_nxt, snd_una).
 """
 from __future__ import annotations
 
