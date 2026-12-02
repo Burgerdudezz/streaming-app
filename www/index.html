@@ -1,16 +1,140 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
-    <title>bksysnet@hcmut welcome</title>
+    <h1>Stream Domain</h1>
+    <p>Bankrupt livestream of team CC04</p>
 
 </head>
-
 <body>
-<div>
-    <h1>bksysnet@hcmut  Domain</h1>
-    <p>This domain is for use in illustrative examples in documents.
-    </p>
-  
+
+<fieldset>
+    <legend>Connect Server</legend>
+    <label>API Server URL: </label>
+    <input type="text" id="apiUrl" value="input url here" style="width: 250px;" />
+    
+    <label>Your name is</label>
+    <input type="text" id="username" value="Chatter 1" />
+
+    <button onclick="startPolling()">Connect</button>
+</fieldset>
+
+<h3>Online: (<span id="userCount">0</span>)</h3>
+<ul id="Member List"></ul>
+
+<hr>
+
+<div id="messages" style="height: 200px; width: 450px; overflow-y: scroll; border: 1px solid #ccc; padding: 5px;"></div>
+
+<br>
+
+<div style="margin-bottom: 10px;">
+    <label>File Upload Progress: </label>
+    <progress id="fileProgress" value="0" max="100"></progress>
+    <span id="progressText">0%</span>
 </div>
+
+  <input type="text" id="msgInput" placeholder="Enter message..." style="width: 250px;" />
+  <button onclick="sendMessage()">Send Message</button>
+  <br><br>
+  <label>Attach File: </label>
+  <input type="file" id="fileInput" onchange="uploadFile()" />
+
+
+<script>
+  let pollingInterval = null;
+
+  function startPolling() {
+    if (pollingInterval) return;
+
+    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
+
+    pollingInterval = setInterval(async () => {
+      try {
+        const streamRes = await fetch(`${serverUrl}/api/stream/status`);
+        const streamData = await streamRes.json();
+        updateStreamStatus(streamData);
+
+        const peersRes = await fetch(`${serverUrl}/api/peers`);
+        const peersData = await peersRes.json();
+        renderPeers(peersData);
+
+        const chatRes = await fetch(`${serverUrl}/api/chat/messages`);
+        const chatData = await chatRes.json();
+        renderMessages(chatData);
+
+      } catch (err) {
+        console.error("Polling Error:", err);
+      }
+    }, 1000);
+  }
+  function renderPeers(peers) {
+    const list = Array.isArray(peers) ? peers : (peers.peers || []);
+    document.getElementById('userCount').textContent = list.length;
+    const ul = document.getElementById('Member List');
+    ul.innerHTML = '';
+    list.forEach(p => {
+        const li = document.createElement('li');
+        li.textContent = typeof p === 'object' ? (p.name || p.id) : p;
+        ul.appendChild(li);
+    });
+  }
+
+  function renderMessages(messages) {
+    const list = Array.isArray(messages) ? messages : (messages.messages || []);
+    const box = document.getElementById('messages');
+    if (!box) return;
+    const isAtBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 50;
+
+    box.innerHTML = '';
+
+    list.forEach(m => {
+      const p = document.createElement('p');
+    
+      p.innerHTML = `<b>${m.sender}:</b> ${m.text}`;
+      p.style.margin = "4px 0";
+      box.appendChild(p);
+    });
+    if (isAtBottom(box)) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  function updateStreamStatus(status) {
+    if (status && status.percent !== undefined) {
+        document.getElementById('fileProgress').value = status.percent;
+        document.getElementById('progressText').textContent = status.percent + '%';
+    }
+  }
+
+  async function sendMessage() {
+    const input = document.getElementById('msgInput');
+    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
+    const sender = document.getElementById('username').value;
+    if (!input.value.trim()) return;
+    const text = input.value.trim();
+    if (!text) return;
+
+    await fetch(`${serverUrl}/api/chat/messages`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sender, text: input.value })
+    });
+    input.value = '';
+  }
+
+  async function uploadFile() {
+    const fileInput = document.getElementById('fileInput');
+    const file = fileInput.files[0];
+    if (!file) return;
+    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
+    const formData = new FormData();
+    formData.append('file', file);
+    await fetch(`${serverUrl}/api/upload`, {
+        method: 'POST',
+        body: formData
+    });
+    fileInput.value = '';
+    }
+</script>
 </body>
 </html>
