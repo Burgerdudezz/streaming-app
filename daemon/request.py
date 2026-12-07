@@ -47,6 +47,9 @@ class Request:
             if not lines:
                 return None, None, None
             method, path, version = lines[0].split()
+            self.url = path
+            if "?" in path:
+                path, _ = path.split("?", 1)
             if path == "/":
                 path = "/index.html"
             return method, path, version

@@ -122,6 +122,8 @@ class HttpAdapter:
             if not self._verify_login_body(req):
                 return resp.build_unauthorized()
             resp.cookies["auth"] = "true"
+        elif req.path == "/login.html" and req.method == "GET":
+            pass
         elif not self._check_auth(req, resp):
             return resp.build_unauthorized()
 
@@ -165,10 +167,35 @@ class HttpAdapter:
             )
         )
 
-        data = run_conn_recv(raw_socket, conn_info)
-        if not data:
+        raw_chunks = bytearray()
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            chunk = run_conn_recv(raw_socket, conn_info)
+            if chunk:
+                raw_chunks.extend(chunk)
+                sep_idx = raw_chunks.find(b"\r\n\r\n")
+                if sep_idx != -1:
+                    header_text = raw_chunks[:sep_idx].decode("utf-8", errors="replace")
+                    content_length = 0
+                    for line in header_text.splitlines()[1:]:
+                        if line.lower().startswith("content-length:"):
+                            try:
+                                content_length = int(line.split(":", 1)[1].strip())
+                            except ValueError:
+                                content_length = 0
+                            break
+
+                    body_received = len(raw_chunks) - (sep_idx + 4)
+                    if body_received >= content_length:
+                        break
+            else:
+                time.sleep(0.02)
+
+        if not raw_chunks:
             print("[HttpAdapter] No data received or connection closed")
             return
+
+        data = bytes(raw_chunks)
 
         try:
             msg = data.decode("utf-8", errors="replace")
