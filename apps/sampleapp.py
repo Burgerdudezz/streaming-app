@@ -1,23 +1,17 @@
-"""
-apps.sampleapp
-~~~~~~~~~~~~~~~~~
-
-RESTful WebApp backend for Hybrid Chat (Tracker + P2P coordination + Channels).
-"""
-
 import json
+import re
 import socket
 import threading
 import time
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 from daemon import StreapRous
 
 app = StreapRous()
 
-# Thread-safe in-memory state for tracker, channels, peer links, and messages
 STATE_LOCK = threading.Lock()
 SERVER_INFO = {"ip": "0.0.0.0", "port": 9000}
+CLUSTER_PORTS = (9001, 9002)
 
 VALID_ACCOUNTS = {
     "admin": "password",
@@ -25,19 +19,18 @@ VALID_ACCOUNTS = {
     "dat": "password",
 }
 
-PEERS = {}          # username -> {"username", "ip", "port", "channel", "last_seen"}
+PEERS = {}
 CHANNELS = {"general": set()}
-PEER_LINKS = []     # [{"source", "target_ip", "target_port", "connected_at"}]
-MESSAGES = []       # [{"id", "type", "from", "to", "channel", "message", "timestamp"}]
+PEER_LINKS = []
+MESSAGES = []
+STREAM_STATUS = {"percent": 0, "filename": "", "size": 0}
 
 
 def _json_response(data):
-    """Serialize Python dict/list to UTF-8 JSON bytes."""
     return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
 def _parse_body(body):
-    """Parse JSON or form-urlencoded HTTP request body into a dictionary."""
     if not body:
         return {}
     if isinstance(body, bytes):
@@ -55,14 +48,46 @@ def _parse_body(body):
         return {k: v[0] if len(v) == 1 else v for k, v in qs.items()}
 
 
+def _normalize_msg(entry):
+    return {
+        "id": entry.get("id", len(MESSAGES) + 1),
+        "type": entry.get("type", "broadcast"),
+        "from": entry.get("from", "anonymous"),
+        "sender": entry.get("from", "anonymous"),
+        "to": entry.get("to"),
+        "channel": entry.get("channel", "general"),
+        "message": entry.get("message", ""),
+        "text": entry.get("message", ""),
+        "timestamp": entry.get("timestamp", time.time()),
+    }
+
+
+def _get_other_nodes():
+    """Return all sibling backend/peer (ip, port) pairs excluding self."""
+    self_ip = SERVER_INFO["ip"]
+    self_port = int(SERVER_INFO["port"])
+    nodes = set()
+
+    for p in CLUSTER_PORTS:
+        if p != self_port:
+            nodes.add((self_ip, p))
+
+    with STATE_LOCK:
+        for peer in PEERS.values():
+            p_ip = peer.get("ip")
+            p_port = int(peer.get("port", 0))
+            if p_ip and p_port and not (p_ip == self_ip and p_port == self_port):
+                nodes.add((p_ip, p_port))
+
+    return list(nodes)
+
+
 def _forward_to_peer(target_ip, target_port, path, payload_dict):
-    """Forward a P2P HTTP POST payload to another peer node if remote."""
     try:
         target_port = int(target_port)
     except (TypeError, ValueError):
         return False
 
-    # Avoid self-loop if target is the current server instance
     if target_ip == SERVER_INFO["ip"] and target_port == int(SERVER_INFO["port"]):
         return True
 
@@ -78,17 +103,25 @@ def _forward_to_peer(target_ip, target_port, path, payload_dict):
     ).encode("utf-8") + body_bytes
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(2.0)
+    sock.settimeout(1.5)
     try:
         sock.connect((target_ip, target_port))
         sock.sendall(raw_req)
         sock.recv(1024)
         return True
-    except Exception as e:
-        print(f"[SampleApp] P2P forward to {target_ip}:{target_port} failed: {e}")
+    except Exception:
         return False
     finally:
         sock.close()
+
+
+def _sync_to_cluster_async(path, payload_dict):
+    for target_ip, target_port in _get_other_nodes():
+        threading.Thread(
+            target=_forward_to_peer,
+            args=(target_ip, target_port, path, payload_dict),
+            daemon=True,
+        ).start()
 
 
 # ==============================================================================
@@ -97,19 +130,34 @@ def _forward_to_peer(target_ip, target_port, path, payload_dict):
 
 @app.route("/login", methods=["POST"])
 def login(headers="guest", body="anonymous"):
-    """Authenticate user credentials and return session confirmation."""
-    payload = _parse_body(body)
+    raw_body = (body or "").strip()
+    is_form = not raw_body.startswith("{")
+    payload = _parse_body(raw_body)
     username = payload.get("username", "guest")
     password = payload.get("password")
 
     if password is not None and username in VALID_ACCOUNTS:
         if VALID_ACCOUNTS[username] != password:
-            return _json_response({
-                "status": "error",
-                "message": "Invalid credentials",
-            })
+            if is_form:
+                return (
+                    b"HTTP/1.1 401 Unauthorized\r\n"
+                    b"Content-Type: text/html\r\n"
+                    b"Content-Length: 47\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b"<h3>401 Unauthorized - Sai tai khoan!</h3>"
+                )
+            return _json_response({"status": "error", "message": "Invalid credentials"})
 
     print(f"[SampleApp] User '{username}' logged in")
+    if is_form:
+        return (
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: /index.html\r\n"
+            b"Set-Cookie: auth=true; Path=/\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+
     return _json_response({
         "status": "ok",
         "username": username,
@@ -119,7 +167,6 @@ def login(headers="guest", body="anonymous"):
 
 @app.route("/echo", methods=["POST"])
 def echo(headers="guest", body="anonymous"):
-    """Echo back JSON payload for connectivity verification."""
     try:
         message = json.loads(body) if isinstance(body, str) else body
         return _json_response({"received": message})
@@ -129,19 +176,16 @@ def echo(headers="guest", body="anonymous"):
 
 @app.route("/hello", methods=["PUT"])
 async def hello(headers, body):
-    """Async route handler verification."""
-    print(f"[SampleApp] ['PUT'] **ASYNC** Hello in {headers} to {body}")
     return _json_response({"id": 1, "name": "Alice", "email": "alice@example.com"})
 
 
 # ==============================================================================
-# Tracker & Peer Discovery Routes
+# Tracker & Cross-Node Peer Discovery Routes
 # ==============================================================================
 
 @app.route("/submit-info", methods=["POST"])
 @app.route("/add-list", methods=["POST"])
 def submit_info(headers="guest", body=""):
-    """Register or refresh an active peer in the tracker registry."""
     payload = _parse_body(body)
     ip = payload.get("ip")
     port = payload.get("port")
@@ -156,6 +200,7 @@ def submit_info(headers="guest", body=""):
 
     peer_record = {
         "username": str(username),
+        "name": str(username),
         "ip": str(ip),
         "port": int(port),
         "channel": str(channel),
@@ -167,15 +212,38 @@ def submit_info(headers="guest", body=""):
         CHANNELS.setdefault(peer_record["channel"], set()).add(peer_record["username"])
 
     print(f"[SampleApp] Registered peer: {peer_record}")
-    return _json_response({
-        "status": "ok",
-        "peer": peer_record,
-    })
+    _sync_to_cluster_async("/sync-peer", peer_record)
+    return _json_response({"status": "ok", "peer": peer_record})
+
+
+@app.route("/sync-peer", methods=["POST"])
+def sync_peer(headers="guest", body=""):
+    payload = _parse_body(body)
+    username = payload.get("username")
+    ip = payload.get("ip")
+    port = payload.get("port")
+    channel = payload.get("channel", "general")
+
+    if username and ip and port:
+        peer_record = {
+            "username": str(username),
+            "name": str(username),
+            "ip": str(ip),
+            "port": int(port),
+            "channel": str(channel),
+            "last_seen": payload.get("last_seen", time.time()),
+        }
+        with STATE_LOCK:
+            PEERS[username] = peer_record
+            CHANNELS.setdefault(channel, set()).add(username)
+        print(f"[SampleApp] Synced remote peer: {username} ({ip}:{port})")
+
+    return _json_response({"status": "synced"})
 
 
 @app.route("/get-list", methods=["GET"])
+@app.route("/api/peers", methods=["GET"])
 def get_list(headers="guest", body=""):
-    """Return all registered peers currently tracked by the server."""
     with STATE_LOCK:
         peer_list = list(PEERS.values())
 
@@ -192,7 +260,6 @@ def get_list(headers="guest", body=""):
 
 @app.route("/join-channel", methods=["POST"])
 def join_channel(headers="guest", body=""):
-    """Add a user to a named chat channel."""
     payload = _parse_body(body)
     username = payload.get("username")
     channel = payload.get("channel", "general")
@@ -214,19 +281,13 @@ def join_channel(headers="guest", body=""):
 
 @app.route("/channels", methods=["GET"])
 def list_channels(headers="guest", body=""):
-    """List all active channels and their members."""
     with STATE_LOCK:
         snapshot = {ch: sorted(list(members)) for ch, members in CHANNELS.items()}
-
-    return _json_response({
-        "status": "ok",
-        "channels": snapshot,
-    })
+    return _json_response({"status": "ok", "channels": snapshot})
 
 
 @app.route("/connect-peer", methods=["POST"])
 def connect_peer(headers="guest", body=""):
-    """Establish a logical P2P session between local user and a target peer."""
     payload = _parse_body(body)
     source = payload.get("from", "anonymous")
     target_user = payload.get("to")
@@ -253,21 +314,17 @@ def connect_peer(headers="guest", body=""):
         }
         PEER_LINKS.append(link)
 
-    return _json_response({
-        "status": "connected",
-        "link": link,
-    })
+    return _json_response({"status": "connected", "link": link})
 
 
 @app.route("/send-peer", methods=["POST"])
 def send_peer(headers="guest", body=""):
-    """Send a direct message to a specific peer (local buffer + remote P2P push)."""
     payload = _parse_body(body)
-    sender = payload.get("from", "anonymous")
+    sender = payload.get("from") or payload.get("sender") or "anonymous"
     target_user = payload.get("to")
     target_ip = payload.get("ip")
     target_port = payload.get("port")
-    text = payload.get("message", "")
+    text = payload.get("message") or payload.get("text") or ""
 
     if not text:
         return _json_response({"status": "error", "message": "Empty message"})
@@ -277,7 +334,7 @@ def send_peer(headers="guest", body=""):
             target_ip = PEERS[target_user]["ip"]
             target_port = PEERS[target_user]["port"]
 
-        msg_entry = {
+        msg_entry = _normalize_msg({
             "id": len(MESSAGES) + 1,
             "type": "direct",
             "from": sender,
@@ -285,7 +342,7 @@ def send_peer(headers="guest", body=""):
             "channel": None,
             "message": text,
             "timestamp": time.time(),
-        }
+        })
         MESSAGES.append(msg_entry)
 
     delivered_remote = False
@@ -300,18 +357,18 @@ def send_peer(headers="guest", body=""):
 
 
 @app.route("/broadcast-peer", methods=["POST"])
+@app.route("/api/chat/messages", methods=["POST"])
 def broadcast_peer(headers="guest", body=""):
-    """Broadcast a message to all peers in a channel (or all online peers)."""
     payload = _parse_body(body)
-    sender = payload.get("from", "anonymous")
+    sender = payload.get("from") or payload.get("sender") or "anonymous"
     channel = payload.get("channel", "general")
-    text = payload.get("message", "")
+    text = payload.get("message") or payload.get("text") or ""
 
     if not text:
         return _json_response({"status": "error", "message": "Empty message"})
 
     with STATE_LOCK:
-        msg_entry = {
+        msg_entry = _normalize_msg({
             "id": len(MESSAGES) + 1,
             "type": "broadcast",
             "from": sender,
@@ -319,49 +376,47 @@ def broadcast_peer(headers="guest", body=""):
             "channel": channel,
             "message": text,
             "timestamp": time.time(),
-        }
+        })
         MESSAGES.append(msg_entry)
 
-        members = CHANNELS.get(channel, set())
-        targets = [
-            p for uname, p in PEERS.items()
-            if uname != sender and (not members or uname in members)
-        ]
-
-    forwarded_count = 0
-    for peer in targets:
-        if _forward_to_peer(peer["ip"], peer["port"], "/receive-peer", msg_entry):
-            forwarded_count += 1
+    _sync_to_cluster_async("/receive-peer", msg_entry)
 
     return _json_response({
         "status": "broadcasted",
-        "forwarded_peers": forwarded_count,
         "data": msg_entry,
     })
 
 
 @app.route("/receive-peer", methods=["POST"])
 def receive_peer(headers="guest", body=""):
-    """Receive an incoming P2P message pushed from another peer node."""
     payload = _parse_body(body)
-    with STATE_LOCK:
-        msg_entry = {
-            "id": len(MESSAGES) + 1,
-            "type": payload.get("type", "direct"),
-            "from": payload.get("from", "remote-peer"),
-            "to": payload.get("to"),
-            "channel": payload.get("channel"),
-            "message": payload.get("message", ""),
-            "timestamp": payload.get("timestamp", time.time()),
-        }
-        MESSAGES.append(msg_entry)
+    ts = payload.get("timestamp", time.time())
+    sender = payload.get("from") or payload.get("sender") or "remote-peer"
+    text = payload.get("message") or payload.get("text") or ""
 
-    return _json_response({"status": "received", "id": msg_entry["id"]})
+    with STATE_LOCK:
+        is_dup = any(
+            m["from"] == sender and m["message"] == text and abs(m["timestamp"] - ts) < 0.001
+            for m in MESSAGES[-20:]
+        )
+        if not is_dup:
+            msg_entry = _normalize_msg({
+                "id": len(MESSAGES) + 1,
+                "type": payload.get("type", "direct"),
+                "from": sender,
+                "to": payload.get("to"),
+                "channel": payload.get("channel"),
+                "message": text,
+                "timestamp": ts,
+            })
+            MESSAGES.append(msg_entry)
+
+    return _json_response({"status": "received"})
 
 
 @app.route("/messages", methods=["GET"])
+@app.route("/api/chat/messages", methods=["GET"])
 def get_messages(headers="guest", body=""):
-    """Retrieve stored direct and channel messages for UI rendering."""
     with STATE_LOCK:
         history = list(MESSAGES[-100:])
 
@@ -372,8 +427,76 @@ def get_messages(headers="guest", body=""):
     })
 
 
+# ==============================================================================
+# Stream & File Upload Progress Routes (Stream Domain UI)
+# ==============================================================================
+
+@app.route("/api/stream/status", methods=["GET"])
+def stream_status(headers="guest", body=""):
+    with STATE_LOCK:
+        snapshot = dict(STREAM_STATUS)
+    return _json_response(snapshot)
+
+
+@app.route("/api/upload", methods=["POST"])
+def upload_file(headers=None, body=""):
+    hdrs = headers or {}
+    filename = unquote(hdrs.get("x-filename", ""))
+    sender = unquote(hdrs.get("x-sender", "Chatter 1"))
+
+    if not filename and isinstance(body, str):
+        m = re.search(r'filename="([^"]+)"', body)
+        if m:
+            filename = m.group(1)
+    if not filename:
+        filename = "uploaded_stream_file.bin"
+
+    size_bytes = len(body.encode("utf-8", errors="replace")) if isinstance(body, str) else len(body)
+
+    with STATE_LOCK:
+        STREAM_STATUS["percent"] = 100
+        STREAM_STATUS["filename"] = filename
+        STREAM_STATUS["size"] = size_bytes
+
+        msg_entry = _normalize_msg({
+            "id": len(MESSAGES) + 1,
+            "type": "broadcast",
+            "from": sender,
+            "channel": "general",
+            "message": f"[Shared file: {filename} ({size_bytes} bytes)]",
+            "timestamp": time.time(),
+        })
+        MESSAGES.append(msg_entry)
+
+    _sync_to_cluster_async("/sync-stream", {
+        "stream_status": dict(STREAM_STATUS),
+        "msg_entry": msg_entry,
+    })
+
+    return _json_response({
+        "status": "ok",
+        "percent": 100,
+        "filename": filename,
+        "size": size_bytes,
+    })
+
+
+@app.route("/sync-stream", methods=["POST"])
+def sync_stream(headers="guest", body=""):
+    payload = _parse_body(body)
+    st = payload.get("stream_status")
+    msg = payload.get("msg_entry")
+
+    with STATE_LOCK:
+        if isinstance(st, dict):
+            STREAM_STATUS.update(st)
+        if isinstance(msg, dict):
+            MESSAGES.append(_normalize_msg(msg))
+
+    return _json_response({"status": "synced"})
+
+
 def create_sampleapp(ip, port):
-    """Configure server address and launch the StreapRous RESTful backend."""
     SERVER_INFO["ip"] = ip
     SERVER_INFO["port"] = int(port)
     app.prepare_address(ip, port)

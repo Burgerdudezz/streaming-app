@@ -137,8 +137,8 @@ class HttpAdapter:
         """Handle standard TCP socket client connection."""
         self.conn = conn
         self.connaddr = addr
-        req = self.request
-        resp = self.response
+        req = Request()
+        resp = Response()
 
         try:
             raw_data = conn.recv(4096)
@@ -158,8 +158,8 @@ class HttpAdapter:
 
     def handle_client_raw(self, raw_socket, conn_info, routes):
         """Handle raw socket client connection via streaprous_raw_connection."""
-        req = self.request
-        resp = self.response
+        req = Request()
+        resp = Response()
 
         print(
             "[HttpAdapter] Invoke handle_client_raw for {}:{}".format(
@@ -200,6 +200,7 @@ class HttpAdapter:
         try:
             msg = data.decode("utf-8", errors="replace")
             req.prepare(msg, routes)
+            print("[HttpAdapter] Body received ({} chars): {}".format(len(req.body), req.body))
             response = self._process_request_sync(req, resp)
         except Exception as e:
             print("[HttpAdapter] Error in handle_client_raw: {}".format(e))
@@ -211,50 +212,7 @@ class HttpAdapter:
 
         time.sleep(self.RAW_CLOSE_DELAY)
         close_connection(raw_socket, conn_info)
-
-    async def handle_client_coroutine(self, reader, writer):
-        """Handle incoming client connection asynchronously."""
-        req = self.request
-        resp = self.response
-        addr = writer.get_extra_info("peername")
-        print("[HttpAdapter] Invoke handle_client_coroutine connection {}".format(addr))
-
-        raw_data = await reader.read(4096)
-        if not raw_data:
-            return
-
-        msg = raw_data.decode("utf-8", errors="replace")
-        req.prepare(msg, routes=self.routes)
-
-        if req.path == "/login" and req.method in ("POST", "PUT"):
-            if not self._verify_login_body(req):
-                response = resp.build_unauthorized()
-            else:
-                resp.cookies["auth"] = "true"
-                if req.hook:
-                    res = (
-                        await req.hook(req.headers, req.body)
-                        if inspect.iscoroutinefunction(req.hook)
-                        else req.hook(req.headers, req.body)
-                    )
-                    response = resp.build_response(req, envelop_content=res)
-                else:
-                    response = resp.build_response(req)
-        elif not self._check_auth(req, resp):
-            response = resp.build_unauthorized()
-        elif req.hook:
-            res = (
-                await req.hook(req.headers, req.body)
-                if inspect.iscoroutinefunction(req.hook)
-                else req.hook(req.headers, req.body)
-            )
-            response = resp.build_response(req, envelop_content=res)
-        else:
-            response = resp.build_response(req)
-
-        writer.write(response)
-        await writer.drain()
-
+    
     def extract_cookies(self, req):
         """Extract cookie key-value pairs from a Request object."""
         cookies = {}

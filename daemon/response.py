@@ -148,22 +148,44 @@ class Response:
     def build_response(self, request, envelop_content=None):
         """Build full HTTP response for dynamic API payloads or static files."""
         if envelop_content is not None:
-            if isinstance(envelop_content, (dict, list)):
-                content = json.dumps(envelop_content).encode("utf-8")
-            elif isinstance(envelop_content, str):
-                content = envelop_content.encode("utf-8")
-            else:
-                content = bytes(envelop_content)
+            if isinstance(envelop_content, bytes) and envelop_content.startswith(b"HTTP/1."):
+                return envelop_content
+            if isinstance(envelop_content, str) and envelop_content.startswith("HTTP/1."):
+                return envelop_content.encode("utf-8")
 
-            if "Content-Type" not in self.headers:
-                self.headers["Content-Type"] = "application/json"
-            self._content = content
-            return self.build_response_header(request) + content
+            if isinstance(envelop_content, (dict, list)):
+                content = json.dumps(envelop_content, ensure_ascii=False).encode("utf-8")
+                content_type = "application/json"
+            elif isinstance(envelop_content, bytes):
+                content = envelop_content
+                stripped = content.lstrip()
+                content_type = (
+                    "application/json"
+                    if stripped.startswith((b"{", b"["))
+                    else "text/plain; charset=utf-8"
+                )
+            else:
+                content = str(envelop_content).encode("utf-8")
+                stripped = content.lstrip()
+                content_type = (
+                    "application/json"
+                    if stripped.startswith((b"{", b"["))
+                    else "text/plain; charset=utf-8"
+                )
+
+            header_lines = [
+                "HTTP/1.1 200 OK",
+                "Cache-Control: no-cache",
+                f"Content-Type: {content_type}",
+                f"Content-Length: {len(content)}",
+                "Connection: close",
+            ]
+            for k, v in getattr(self, "cookies", {}).items():
+                header_lines.append(f"Set-Cookie: {k}={v}; Path=/")
+
+            return ("\r\n".join(header_lines) + "\r\n\r\n").encode("utf-8") + content
 
         path = request.path
-        if not path:
-            return self.build_notfound()
-
         mime_type = self.get_mime_type(path)
         print("[Response] {} path {} mime_type {}".format(request.method, path, mime_type))
 

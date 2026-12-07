@@ -1,81 +1,127 @@
 <!doctype html>
 <html lang="en">
 <head>
+    <meta charset="UTF-8">
+    <title>Stream Domain - Team CC04</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="container" style="text-align: left; max-width: 650px;">
     <h1>Stream Domain</h1>
     <p>Bankrupt livestream of team CC04</p>
 
-</head>
-<body>
+    <fieldset>
+        <legend>Connect Server</legend>
+        <label>API Server URL: </label>
+        <input type="text" id="apiUrl" value="" style="width: 230px;" />
 
-<fieldset>
-    <legend>Connect Server</legend>
-    <label>API Server URL: </label>
-    <input type="text" id="apiUrl" value="input url here" style="width: 250px;" />
-    
-    <label>Your name is</label>
-    <input type="text" id="username" value="Chatter 1" />
+        <label>Your name is: </label>
+        <input type="text" id="username" value="Chatter 1" style="width: 120px;" />
 
-    <button onclick="startPolling()">Connect</button>
-</fieldset>
+        <button onclick="connectServer()">Connect</button>
+        <span id="connStatus" style="margin-left: 8px; color: green; font-weight: bold;"></span>
+    </fieldset>
 
-<h3>Online: (<span id="userCount">0</span>)</h3>
-<ul id="Member List"></ul>
+    <h3>Online: (<span id="userCount">0</span>)</h3>
+    <ul id="memberList"></ul>
 
-<hr>
+    <hr>
 
-<div id="messages" style="height: 200px; width: 450px; overflow-y: scroll; border: 1px solid #ccc; padding: 5px;"></div>
+    <div id="messages" style="height: 220px; width: 100%; box-sizing: border-box; overflow-y: scroll; border: 1px solid #ccc; padding: 8px; background: #fafafa;"></div>
 
-<br>
+    <br>
 
-<div style="margin-bottom: 10px;">
-    <label>File Upload Progress: </label>
-    <progress id="fileProgress" value="0" max="100"></progress>
-    <span id="progressText">0%</span>
+    <div style="margin-bottom: 10px;">
+        <label>File Upload / Stream Progress: </label>
+        <progress id="fileProgress" value="0" max="100"></progress>
+        <span id="progressText">0%</span>
+        <span id="streamFileName" style="margin-left: 8px; color: #555;"></span>
+    </div>
+
+    <input type="text" id="msgInput" placeholder="Enter message..." style="width: 75%; padding: 6px;"
+           onkeydown="if(event.key==='Enter') sendMessage()" />
+    <button onclick="sendMessage()" style="padding: 6px 12px;">Send Message</button>
+
+    <br><br>
+    <label>Attach File: </label>
+    <input type="file" id="fileInput" onchange="uploadFile()" />
 </div>
-
-  <input type="text" id="msgInput" placeholder="Enter message..." style="width: 250px;" />
-  <button onclick="sendMessage()">Send Message</button>
-  <br><br>
-  <label>Attach File: </label>
-  <input type="file" id="fileInput" onchange="uploadFile()" />
-
 
 <script>
   let pollingInterval = null;
 
-  function startPolling() {
-    if (pollingInterval) return;
+  window.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('apiUrl').value = window.location.origin;
+  });
 
-    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
-
-    pollingInterval = setInterval(async () => {
-      try {
-        const streamRes = await fetch(`${serverUrl}/api/stream/status`);
-        const streamData = await streamRes.json();
-        updateStreamStatus(streamData);
-
-        const peersRes = await fetch(`${serverUrl}/api/peers`);
-        const peersData = await peersRes.json();
-        renderPeers(peersData);
-
-        const chatRes = await fetch(`${serverUrl}/api/chat/messages`);
-        const chatData = await chatRes.json();
-        renderMessages(chatData);
-
-      } catch (err) {
-        console.error("Polling Error:", err);
-      }
-    }, 1000);
+  function getServerUrl() {
+    return document.getElementById('apiUrl').value.trim().replace(/\/$/, "");
   }
+
+  async function connectServer() {
+    const serverUrl = getServerUrl();
+    const username = document.getElementById('username').value.trim() || "Chatter 1";
+
+    let peerIp = window.location.hostname || "127.0.0.1";
+    let peerPort = parseInt(window.location.port || "9001", 10);
+    try {
+      const parsed = new URL(serverUrl);
+      peerIp = parsed.hostname;
+      peerPort = parseInt(parsed.port || "80", 10);
+    } catch (e) {}
+
+    try {
+      await fetch(`${serverUrl}/submit-info`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: username,
+          ip: peerIp,
+          port: peerPort,
+          channel: "general"
+        })
+      });
+      document.getElementById('connStatus').textContent = "Connected";
+    } catch (err) {
+      document.getElementById('connStatus').textContent = "Failed";
+      console.error("Register Error:", err);
+    }
+
+    await pollOnce();
+    if (!pollingInterval) {
+      pollingInterval = setInterval(pollOnce, 1500);
+    }
+  }
+
+  async function pollOnce() {
+    const serverUrl = getServerUrl();
+    try {
+      const [streamRes, peersRes, chatRes] = await Promise.all([
+        fetch(`${serverUrl}/api/stream/status`, { credentials: 'include' }),
+        fetch(`${serverUrl}/api/peers`, { credentials: 'include' }),
+        fetch(`${serverUrl}/api/chat/messages`, { credentials: 'include' })
+      ]);
+
+      if (streamRes.ok) updateStreamStatus(await streamRes.json());
+      if (peersRes.ok) renderPeers(await peersRes.json());
+      if (chatRes.ok) renderMessages(await chatRes.json());
+    } catch (err) {
+      console.error("Polling Error:", err);
+    }
+  }
+
   function renderPeers(peers) {
     const list = Array.isArray(peers) ? peers : (peers.peers || []);
     document.getElementById('userCount').textContent = list.length;
-    const ul = document.getElementById('Member List');
+    const ul = document.getElementById('memberList');
     ul.innerHTML = '';
     list.forEach(p => {
-        const li = document.createElement('li');
-        li.textContent = typeof p === 'object' ? (p.name || p.id) : p;
-        ul.appendChild(li);
+      const li = document.createElement('li');
+      const uname = typeof p === 'object' ? (p.username || p.name || p.id) : p;
+      const addr = (typeof p === 'object' && p.ip && p.port) ? ` (${p.ip}:${p.port})` : '';
+      li.textContent = uname + addr;
+      ul.appendChild(li);
     });
   }
 
@@ -86,55 +132,78 @@
     const isAtBottom = box.scrollHeight - box.scrollTop <= box.clientHeight + 50;
 
     box.innerHTML = '';
-
     list.forEach(m => {
       const p = document.createElement('p');
-    
-      p.innerHTML = `<b>${m.sender}:</b> ${m.text}`;
+      const sender = m.sender || m.from || "unknown";
+      const text = m.text || m.message || "";
+      p.innerHTML = `<b>${sender}:</b> ${text}`;
       p.style.margin = "4px 0";
       box.appendChild(p);
     });
-    if (isAtBottom(box)) {
+
+    if (isAtBottom) {
       box.scrollTop = box.scrollHeight;
     }
   }
 
   function updateStreamStatus(status) {
     if (status && status.percent !== undefined) {
-        document.getElementById('fileProgress').value = status.percent;
-        document.getElementById('progressText').textContent = status.percent + '%';
+      document.getElementById('fileProgress').value = status.percent;
+      document.getElementById('progressText').textContent = status.percent + '%';
+      if (status.filename) {
+        document.getElementById('streamFileName').textContent = `(${status.filename})`;
+      }
     }
   }
 
   async function sendMessage() {
     const input = document.getElementById('msgInput');
-    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
-    const sender = document.getElementById('username').value;
-    if (!input.value.trim()) return;
+    const serverUrl = getServerUrl();
+    const sender = document.getElementById('username').value.trim() || "Chatter 1";
     const text = input.value.trim();
     if (!text) return;
 
-    await fetch(`${serverUrl}/api/chat/messages`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sender, text: input.value })
-    });
     input.value = '';
+    await fetch(`${serverUrl}/api/chat/messages`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sender: sender, from: sender, text: text, message: text, channel: "general" })
+    });
+    await pollOnce();
   }
 
-  async function uploadFile() {
+  function uploadFile() {
     const fileInput = document.getElementById('fileInput');
     const file = fileInput.files[0];
     if (!file) return;
-    const serverUrl = document.getElementById('apiUrl').value.replace(/\/$/, "");
+
+    const serverUrl = getServerUrl();
+    const sender = document.getElementById('username').value.trim() || "Chatter 1";
     const formData = new FormData();
     formData.append('file', file);
-    await fetch(`${serverUrl}/api/upload`, {
-        method: 'POST',
-        body: formData
-    });
-    fileInput.value = '';
-    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${serverUrl}/api/upload`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    xhr.setRequestHeader('X-Sender', encodeURIComponent(sender));
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        updateStreamStatus({ percent: pct, filename: file.name });
+      }
+    };
+
+    xhr.onload = async () => {
+      updateStreamStatus({ percent: 100, filename: file.name });
+      fileInput.value = '';
+      await pollOnce();
+    };
+
+    xhr.send(formData);
+  }
 </script>
 </body>
 </html>
