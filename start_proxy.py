@@ -71,10 +71,10 @@ def parse_virtual_hosts(config_file):
         proxy_passes = re.findall(r'proxy_pass\s+http://([^\s;]+);', block)
         map = proxy_map.get(host,[])
         map = map + proxy_passes
-        proxy_map[host] = map
+        proxy_map[host] = maps
 
         # Find dist_policy if present
-        policy_match = re.search(r'dist_policy\s+(\w+)', block)
+        policy_match = re.search(r'dist_policy\s+([^\s;]+)', block)
         if policy_match:
             dist_policy_map = policy_match.group(1)
         else: #default policy is round_robin
