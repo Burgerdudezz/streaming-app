@@ -71,7 +71,7 @@ def parse_virtual_hosts(config_file):
         proxy_passes = re.findall(r'proxy_pass\s+http://([^\s;]+);', block)
         map = proxy_map.get(host,[])
         map = map + proxy_passes
-        proxy_map[host] = maps
+        proxy_map[host] = map
 
         # Find dist_policy if present
         policy_match = re.search(r'dist_policy\s+([^\s;]+)', block)
