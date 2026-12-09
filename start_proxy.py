@@ -47,7 +47,7 @@ from daemon import create_proxy
 PROXY_PORT = 8080
 
 
-def parse_virtual_hosts(config_file):
+def parse_virtual_hosts(config_file, server_ip):
     """
     Parses virtual host blocks from a config file.
 
@@ -57,6 +57,7 @@ def parse_virtual_hosts(config_file):
 
     with open(config_file, 'r') as f:
         config_text = f.read()
+        config_text = config_text.replace("SERVER_IP", server_ip)  
 
     # Match each host block
     host_blocks = re.findall(r'host\s+"([^"]+)"\s*\{(.*?)\}', config_text, re.DOTALL)
@@ -121,6 +122,6 @@ if __name__ == "__main__":
     ip = args.server_ip
     port = args.server_port
 
-    routes = parse_virtual_hosts("config/proxy.conf")
+    routes = parse_virtual_hosts("config/proxy.conf", ip)
 
     create_proxy(ip, port, routes)

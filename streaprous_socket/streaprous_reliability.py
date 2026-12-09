@@ -133,6 +133,7 @@ def reliable_send(sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
                     f"cwnd: {prev_cwnd:.0f}B -> {new_cwnd:.0f}B, ssthresh={congestion_control.ssthresh:.0f}B"
                 )
             retries += 1
+            timeout = min(timeout * 2, 120)
             deadline = time.time() + timeout
             didsth = True
 
