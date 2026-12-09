@@ -103,20 +103,20 @@ def reliable_send(sock, src_ip, dest_ip, src_port, dst_port, seq, ack_seq,
                 dup_acks = 0
                 deadline = time.time() + timeout
 
-            elif tcp['ack_seq'] == oldest_unacked and len(sliding_window) > 0:
-                if tcp['window'] == prev_peer_rwnd and st["peer_rwnd"] > 0:
-                    dup_acks += 1
-                    if dup_acks == 3:
-                        print(f"[Streap_RDT] 3 dup ACKs for seq={sliding_window[0][0]}, fast retransmit")
-                        sock.sendto(sliding_window[0][1], (dest_ip, 0))
-                        sliding_window[0] = (sliding_window[0][0], sliding_window[0][1], sliding_window[0][2], None)
-                        prev_cwnd = congestion_control.cwnd
-                        new_cwnd = congestion_control.on_loss()
-                        print(
-                            f"[Streap_CC] Fast Retransmit LOSS -> w_max={congestion_control.w_max:.0f}B, "
-                            f"cwnd: {prev_cwnd:.0f}B -> {new_cwnd:.0f}B, ssthresh={congestion_control.ssthresh:.0f}B"
-                        )
-                        deadline = time.time() + timeout
+            
+            elif tcp["ack_seq"] == oldest_unacked and len(sliding_window) >0 and tcp["window"] == prev_peer_rwnd and st["peer_rwnd"] > 0:
+                dup_acks += 1
+                if dup_acks == 3:
+                    print(f"[Streap_RDT] 3 dup ACKs for seq={sliding_window[0][0]}, fast retransmit")
+                    sock.sendto(sliding_window[0][1], (dest_ip, 0))
+                    sliding_window[0] = (sliding_window[0][0], sliding_window[0][1], sliding_window[0][2], None)
+                    prev_cwnd = congestion_control.cwnd
+                    new_cwnd = congestion_control.on_loss()
+                    print(
+                        f"[Streap_CC] Fast Retransmit LOSS -> w_max={congestion_control.w_max:.0f}B, "
+                        f"cwnd: {prev_cwnd:.0f}B -> {new_cwnd:.0f}B, ssthresh={congestion_control.ssthresh:.0f}B"
+                    )
+                    deadline = time.time() + timeout
             didsth = True
 
         if len(sliding_window) > 0 and time.time() > deadline:
