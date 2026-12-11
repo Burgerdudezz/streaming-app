@@ -11,7 +11,7 @@ app = StreapRous()
 
 STATE_LOCK = threading.Lock()
 SERVER_INFO = {"ip": "0.0.0.0", "port": 9000}
-CLUSTER_PORTS = (9001, 9002)
+CLUSTER_PORTS = (9002, 9003)
 
 VALID_ACCOUNTS = {
     "admin": "password",
@@ -63,7 +63,8 @@ def _normalize_msg(entry):
 
 
 def _get_other_nodes():
-    """Return all sibling backend/peer (ip, port) pairs excluding self."""
+    if SERVER_INFO["port"] not in CLUSTER_PORTS:
+        return []
     self_ip = SERVER_INFO["ip"]
     self_port = int(SERVER_INFO["port"])
     nodes = set()
